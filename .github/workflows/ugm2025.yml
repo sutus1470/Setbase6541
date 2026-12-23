@@ -1,0 +1,85 @@
+name: UGM2025 full geoid grid
+# Height anomaly grids of WHU-CASM-UGM2025 (full degree 11000 and the 2190 version) over Thailand, with a comparison report
+# Manual run: Actions tab, "UGM2025 full geoid grid", Run workflow (also runs when this file is created or changed)
+# The tools are in tools/ugm inside project.zip at the repo root
+on:
+  workflow_dispatch:
+    inputs:
+      url_full:
+        description: 'Full model link (.zip or .gfc) from icgem.gfz.de, empty = built-in link'
+        required: false
+        default: ''
+      url_2159:
+        description: 'Model 2190 link (_2159 .gfc or .zip), empty = built-in link'
+        required: false
+        default: ''
+      per_degree:
+        description: 'Grid intervals per degree (60 = 1 arc-minute)'
+        required: false
+        default: '60'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ugm2025.yml'
+jobs:
+  ugm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      URL_FULL: ${{ inputs.url_full || 'https://icgem.gfz.de/getmodel/zip/f8487266ce1ec202ec0dd898187b8c1b9876cf439be0a20ea5a858c1bfbaacde/WHU-CASM-UGM2025_11000.zip' }}
+      URL_FULL_GFC: 'https://icgem.gfz.de/getmodel/gfc/f8487266ce1ec202ec0dd898187b8c1b9876cf439be0a20ea5a858c1bfbaacde/WHU-CASM-UGM2025_11000.gfc'
+      URL_2159: ${{ inputs.url_2159 || 'https://icgem.gfz.de/getmodel/gfc/82962bb8156bfbf074b8f97bf558ac0e0ee5e481c864a29441fb0f68ddb26be2/WHU-CASM-UGM2025_2159.gfc' }}
+      PER: ${{ inputs.per_degree || '60' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get tools from project.zip
+        run: |
+          set -e
+          if [ ! -f tools/ugm/synth.c ]; then
+            ls -l project.zip
+            unzip -q -o project.zip 'tools/ugm/*' -d .
+          fi
+          ls -l tools/ugm
+      - name: Build and self-test
+        run: |
+          set -e
+          mkdir -p out
+          gcc -O3 -march=native -fopenmp -o synth tools/ugm/synth.c -lm
+          nproc; free -g; df -h .
+          ./synth --selftest 11000 2>&1 | tee out/log.txt
+          ./synth --mkgfc 1500 > /tmp/t.gfc
+          ./synth /tmp/t.txt 5 21 97 106 4 < /tmp/t.gfc 2>> out/log.txt
+          python3 tools/ugm/check_synth.py /tmp/t.txt | tee -a out/log.txt
+          rm -f /tmp/t.gfc /tmp/t.txt
+      - name: Model 2190 (file _2159)
+        run: |
+          set -eo pipefail
+          feed() { if head -c 2 "$1" | grep -q PK; then if unzip -l "$1" | grep -qi '\.gfc'; then unzip -p "$1" '*.gfc' '*.GFC' 2>/dev/null || unzip -p "$1"; else unzip -p "$1"; fi; elif gzip -t "$1" 2>/dev/null; then gzip -dc "$1"; else cat "$1"; fi; }
+          curl -L --fail --retry 5 --retry-delay 20 -A 'Mozilla/5.0' -o m2159.bin "$URL_2159"
+          ls -l m2159.bin; head -c 300 m2159.bin | head -5 || true
+          feed m2159.bin | ./synth out/UGM2025_2159_zeta.txt 5 21 97 106 "$PER" 2>&1 | grep -v '/961' | tee -a out/log.txt
+          rm -f m2159.bin
+      - name: Full model (degree 11000)
+        run: |
+          set -eo pipefail
+          feed() { if head -c 2 "$1" | grep -q PK; then if unzip -l "$1" | grep -qi '\.gfc'; then unzip -p "$1" '*.gfc' '*.GFC' 2>/dev/null || unzip -p "$1"; else unzip -p "$1"; fi; elif gzip -t "$1" 2>/dev/null; then gzip -dc "$1"; else cat "$1"; fi; }
+          if curl -L --fail --retry 5 --retry-delay 30 -A 'Mozilla/5.0' -o full.bin "$URL_FULL"; then
+            ls -l full.bin; df -h .
+            if head -c 2 full.bin | grep -q PK; then unzip -l full.bin | tee -a out/log.txt; fi
+            feed full.bin | ./synth out/UGM2025_11000_zeta.txt 5 21 97 106 "$PER" 2>&1 | tee -a out/log.txt
+            rm -f full.bin
+          else
+            echo "zip download failed, streaming the .gfc instead" | tee -a out/log.txt
+            curl -L --fail --retry 3 --retry-delay 30 -A 'Mozilla/5.0' "$URL_FULL_GFC" | ./synth out/UGM2025_11000_zeta.txt 5 21 97 106 "$PER" 2>&1 | tee -a out/log.txt
+          fi
+      - name: Compare
+        run: |
+          set -eo pipefail
+          python3 tools/ugm/compare.py out/UGM2025_11000_zeta.txt out/UGM2025_2159_zeta.txt tools/ugm/icgem_2159_geoid_0p05.gdf.gz out/report.md | tee -a out/log.txt
+          cat out/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: UGM2025-grid
+          path: out/
+          compression-level: 9
